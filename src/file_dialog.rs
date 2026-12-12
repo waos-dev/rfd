@@ -106,8 +106,7 @@ impl FileDialog {
             self.parent_view = parent
                 .window_handle()
                 .ok()
-                .and_then(wasdk::view_of_window_handle)
-                .map(std::sync::Arc::new);
+                .and_then(wasdk::views::view_of_window_handle);
         }
         self
     }

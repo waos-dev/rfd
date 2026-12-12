@@ -1,4 +1,4 @@
-//! WaOS backend for file dialogs, backed by `wasdk::file_dialogs`.
+//! WaOS backend for file dialogs, backed by `wasdk::file_picker`.
 //!
 //! Each picked file or folder is mounted into the program at its own path and is opened
 //! read-only; a save target is mounted writable. The parent window is resolved to a WaOS
@@ -7,8 +7,8 @@
 
 use std::path::{Path, PathBuf};
 
-use wasdk::file_dialogs::{
-    self, DialogError, FileDialogs, FolderOptions, OpenOptions, SaveOptions,
+use wasdk::file_picker::{
+    self, FileType, FolderOptions, OpenOptions, PickedEntry, PickerError, SaveOptions,
 };
 
 use crate::backend::{
@@ -24,15 +24,23 @@ fn is_any_file_filter(filter: &Filter) -> bool {
     filter.extensions.is_empty() || filter.extensions.iter().all(|ext| ext == "*")
 }
 
+fn file_type_of(filter: &Filter) -> FileType {
+    FileType {
+        label: filter.name.clone(),
+        extensions: filter.extensions.clone(),
+        mime_types: Vec::new(),
+    }
+}
+
 fn build_open_options(dialog: &FileDialog) -> OpenOptions {
     let options = OpenOptions::new();
     for filter in &dialog.filters {
         if !is_any_file_filter(filter) {
-            options.add_type(&filter.name, &filter.extensions, &[]);
+            options.add_type(&file_type_of(filter));
         }
     }
     if let Some(dir) = dialog.starting_directory.as_deref().and_then(Path::to_str) {
-        options.initial_folder(dir);
+        options.set_initial_folder(dir);
     }
     options
 }
@@ -40,7 +48,7 @@ fn build_open_options(dialog: &FileDialog) -> OpenOptions {
 fn build_folder_options(dialog: &FileDialog) -> FolderOptions {
     let options = FolderOptions::new();
     if let Some(dir) = dialog.starting_directory.as_deref().and_then(Path::to_str) {
-        options.initial_folder(dir);
+        options.set_initial_folder(dir);
     }
     options
 }
@@ -49,48 +57,46 @@ fn build_save_options(dialog: &FileDialog) -> SaveOptions {
     let options = SaveOptions::new();
     for filter in &dialog.filters {
         if !is_any_file_filter(filter) {
-            options.add_type(&filter.name, &filter.extensions, &[]);
+            options.add_type(&file_type_of(filter));
         }
     }
     if let Some(dir) = dialog.starting_directory.as_deref().and_then(Path::to_str) {
-        options.initial_folder(dir);
+        options.set_initial_folder(dir);
     }
     if let Some(name) = &dialog.file_name {
-        options.suggested_name(name);
+        options.set_suggested_name(name);
     }
     options
 }
 
-fn file_dialogs() -> Option<FileDialogs> {
-    let dialogs = file_dialogs::get_file_dialogs();
-    if dialogs.is_none() {
-        log::warn!("WaOS file dialogs are not available");
-    }
-    dialogs
-}
-
-fn unwrap_single(kind: &str, result: Result<Option<String>, DialogError>) -> Option<FileHandle> {
+fn unwrap_single(
+    kind: &str,
+    result: Result<Option<PickedEntry>, PickerError>,
+) -> Option<FileHandle> {
     match result {
-        Ok(Some(path)) => Some(FileHandle::wrap(PathBuf::from(path))),
+        Ok(Some(entry)) => Some(FileHandle::wrap(PathBuf::from(entry.path()))),
         Ok(None) => None,
-        Err(DialogError::Failed(reason)) => {
-            log::warn!("WaOS {kind} dialog failed: {reason}");
+        Err(err) => {
+            log::warn!("WaOS {kind} dialog failed: {err:?}");
             None
         }
     }
 }
 
-fn unwrap_list(kind: &str, result: Result<Vec<String>, DialogError>) -> Option<Vec<FileHandle>> {
+fn unwrap_list(
+    kind: &str,
+    result: Result<Vec<PickedEntry>, PickerError>,
+) -> Option<Vec<FileHandle>> {
     match result {
-        Ok(paths) if paths.is_empty() => None,
-        Ok(paths) => Some(
-            paths
+        Ok(entries) if entries.is_empty() => None,
+        Ok(entries) => Some(
+            entries
                 .into_iter()
-                .map(|path| FileHandle::wrap(PathBuf::from(path)))
+                .map(|entry| FileHandle::wrap(PathBuf::from(entry.path())))
                 .collect(),
         ),
-        Err(DialogError::Failed(reason)) => {
-            log::warn!("WaOS {kind} dialog failed: {reason}");
+        Err(err) => {
+            log::warn!("WaOS {kind} dialog failed: {err:?}");
             None
         }
     }
@@ -103,22 +109,18 @@ fn unwrap_list(kind: &str, result: Result<Vec<String>, DialogError>) -> Option<V
 impl AsyncFilePickerDialogImpl for FileDialog {
     fn pick_file_async(self) -> DialogFutureType<Option<FileHandle>> {
         Box::pin(async move {
-            let dialogs = file_dialogs()?;
             let options = build_open_options(&self);
-            let result = dialogs
-                .open_file(self.parent_view.as_deref(), options)
-                .await;
+            let parent = self.parent_view.as_deref().map(wasdk::views::View::raw);
+            let result = file_picker::open_file(parent, &options).await;
             unwrap_single("open file", result)
         })
     }
 
     fn pick_files_async(self) -> DialogFutureType<Option<Vec<FileHandle>>> {
         Box::pin(async move {
-            let dialogs = file_dialogs()?;
             let options = build_open_options(&self);
-            let result = dialogs
-                .open_files(self.parent_view.as_deref(), options)
-                .await;
+            let parent = self.parent_view.as_deref().map(wasdk::views::View::raw);
+            let result = file_picker::open_files(parent, &options).await;
             unwrap_list("open files", result)
         })
     }
@@ -142,11 +144,9 @@ impl FilePickerDialogImpl for FileDialog {
 impl AsyncFolderPickerDialogImpl for FileDialog {
     fn pick_folder_async(self) -> DialogFutureType<Option<FileHandle>> {
         Box::pin(async move {
-            let dialogs = file_dialogs()?;
             let options = build_folder_options(&self);
-            let result = dialogs
-                .open_folder(self.parent_view.as_deref(), options)
-                .await;
+            let parent = self.parent_view.as_deref().map(wasdk::views::View::raw);
+            let result = file_picker::open_folder(parent, &options).await;
             unwrap_single("open folder", result)
         })
     }
@@ -174,11 +174,9 @@ impl FolderPickerDialogImpl for FileDialog {
 impl AsyncFileSaveDialogImpl for FileDialog {
     fn save_file_async(self) -> DialogFutureType<Option<FileHandle>> {
         Box::pin(async move {
-            let dialogs = file_dialogs()?;
             let options = build_save_options(&self);
-            let result = dialogs
-                .save_file(self.parent_view.as_deref(), options)
-                .await;
+            let parent = self.parent_view.as_deref().map(wasdk::views::View::raw);
+            let result = file_picker::save_file(parent, &options).await;
             unwrap_single("save file", result)
         })
     }
